@@ -17,6 +17,7 @@ from sklearn.model_selection import (
     GridSearchCV,
     GroupKFold,
     GroupShuffleSplit,
+    GroupTimeSeriesSplit,
     KFold,
     LeaveOneGroupOut,
     LeaveOneOut,
@@ -79,6 +80,7 @@ GROUP_SPLITTERS = [
     StratifiedGroupKFold(),
     LeaveOneGroupOut(),
     GroupShuffleSplit(),
+    GroupTimeSeriesSplit(),
 ]
 GROUP_SPLITTER_NAMES = set(splitter.__class__.__name__ for splitter in GROUP_SPLITTERS)
 
@@ -223,6 +225,7 @@ def test_2d_y():
         LeavePGroupsOut(n_groups=2),
         GroupKFold(n_splits=3),
         TimeSeriesSplit(),
+        GroupTimeSeriesSplit(),
         PredefinedSplit(test_fold=groups),
     ]
     for splitter in splitters:
@@ -1921,6 +1924,212 @@ def test_time_series_gap():
     with pytest.raises(ValueError, match="Too many splits.*and gap"):
         splits = TimeSeriesSplit(n_splits=4, gap=2).split(X)
         next(splits)
+
+
+def test_group_time_series_cv():
+    X = np.zeros((14, 2))
+    groups = np.repeat(np.arange(7), 2)
+    y = np.zeros(14)
+
+    # Should fail if there are more folds than groups
+    with pytest.raises(ValueError, match="Cannot have number of folds.*greater"):
+        next(GroupTimeSeriesSplit(n_splits=7).split(X, y, groups))
+
+    gtscv = GroupTimeSeriesSplit(2)
+
+    # Manually check that Group Time Series CV preserves
+    # group ordering on toy datasets
+    splits = gtscv.split(X, y, groups)
+
+    train, test = next(splits)
+    assert_array_equal(train, [0, 1, 2, 3, 4, 5])
+    assert_array_equal(test, [6, 7, 8, 9])
+
+    train, test = next(splits)
+    assert_array_equal(train, [0, 1, 2, 3, 4, 5, 6, 7, 8, 9])
+    assert_array_equal(test, [10, 11, 12, 13])
+
+    # Check get_n_splits returns the correct number of splits
+    splits = GroupTimeSeriesSplit(2).split(X, y, groups)
+    n_splits_actual = len(list(splits))
+
+    assert n_splits_actual == gtscv.get_n_splits()
+    assert n_splits_actual == 2
+
+
+def test_group_time_series_ordering():
+    X = np.zeros((14, 2))
+    y = np.zeros(14)
+
+    # Groups appear in non-numerical order and have unequal sizes
+    groups = np.array([30, 30, 10, 20, 20, 20, 40, 40, 50, 60, 60, 70, 70, 70])
+
+    splits = GroupTimeSeriesSplit(n_splits=2).split(X, y, groups)
+
+    train, test = next(splits)
+
+    assert_array_equal(train, [0, 1, 2, 3, 4, 5])  # groups (30, 30, 10, 20, 20, 20)
+    assert_array_equal(test, [6, 7, 8])  # groups (40, 40, 50)
+
+    train, test = next(splits)
+
+    # groups (30, 30, 10, 20, 20, 20, 40, 40, 50)
+    assert_array_equal(train, [0, 1, 2, 3, 4, 5, 6, 7, 8])
+    # groups (60, 60, 70, 70, 70)
+    assert_array_equal(test, [9, 10, 11, 12, 13])
+
+
+def _check_group_time_series_max_train_size(
+    splits, check_splits, groups, max_train_size
+):
+    for (train, test), (check_train, check_test) in zip(splits, check_splits):
+        assert_array_equal(test, check_test)
+
+        train_groups = np.unique(groups[check_train])
+
+        assert len(train_groups) <= max_train_size
+
+        # Training groups must be a suffix of the original
+        # training groups, preserving temporal ordering
+        original_train_groups = np.unique(groups[train])
+        expected_groups = original_train_groups[-max_train_size:]
+
+        assert_array_equal(train_groups, expected_groups)
+
+
+def test_group_time_series_max_train_size():
+    X = np.zeros((12, 1))
+    y = np.zeros(12)
+
+    groups = np.repeat(np.arange(6), 2)
+
+    splits = GroupTimeSeriesSplit(n_splits=3).split(X, y, groups)
+
+    # Test when max_train_size equals the number of
+    # training groups in the first fold
+    check_splits = GroupTimeSeriesSplit(n_splits=3, max_train_size=3).split(
+        X, y, groups
+    )
+
+    _check_group_time_series_max_train_size(splits, check_splits, groups, 3)
+
+    # Test when max_train_size is smaller than the
+    # number of training groups
+    check_splits = GroupTimeSeriesSplit(n_splits=3, max_train_size=2).split(
+        X, y, groups
+    )
+
+    _check_group_time_series_max_train_size(splits, check_splits, groups, 2)
+
+    # Test when max_train_size is greater than the
+    # number of available training groups
+    check_splits = GroupTimeSeriesSplit(n_splits=3, max_train_size=5).split(
+        X, y, groups
+    )
+
+    _check_group_time_series_max_train_size(splits, check_splits, groups, 5)
+
+
+def test_group_time_series_test_size():
+    X = np.zeros((20, 1))
+    y = np.zeros(20)
+    groups = np.repeat(np.arange(10), 2)
+
+    # Test alone
+    splits = GroupTimeSeriesSplit(n_splits=3, test_size=3).split(X, y, groups)
+
+    train, test = next(splits)
+    assert_array_equal(train, [0, 1])
+    assert_array_equal(test, [2, 3, 4, 5, 6, 7])
+
+    train, test = next(splits)
+    assert_array_equal(train, np.arange(8))
+    assert_array_equal(test, np.arange(8, 14))
+
+    train, test = next(splits)
+    assert_array_equal(train, np.arange(14))
+    assert_array_equal(test, np.arange(14, 20))
+
+    # Test with max_train_size
+    splits = GroupTimeSeriesSplit(n_splits=2, test_size=2, max_train_size=3).split(
+        X, y, groups
+    )
+
+    train, test = next(splits)
+    assert_array_equal(train, np.arange(6, 12))
+    assert_array_equal(test, np.arange(12, 16))
+
+    train, test = next(splits)
+    assert_array_equal(train, np.arange(10, 16))
+    assert_array_equal(test, np.arange(16, 20))
+
+    # Should fail with insufficient groups
+    with pytest.raises(ValueError, match="Too many splits.*with test_size"):
+        splits = GroupTimeSeriesSplit(n_splits=5, test_size=2).split(X, y, groups)
+
+        next(splits)
+
+
+def test_group_time_series_gap():
+    X = np.zeros((20, 1))
+    y = np.zeros(20)
+    groups = np.repeat(np.arange(10), 2)
+
+    # Test alone
+    splits = GroupTimeSeriesSplit(n_splits=2, gap=2).split(X, y, groups)
+
+    train, test = next(splits)
+    assert_array_equal(train, np.arange(4))
+    assert_array_equal(test, np.arange(8, 14))
+
+    train, test = next(splits)
+    assert_array_equal(train, np.arange(10))
+    assert_array_equal(test, np.arange(14, 20))
+
+    # Test with max_train_size
+    splits = GroupTimeSeriesSplit(n_splits=3, gap=2, max_train_size=2).split(
+        X, y, groups
+    )
+
+    train, test = next(splits)
+    assert_array_equal(train, [0, 1, 2, 3])
+    assert_array_equal(test, [8, 9, 10, 11])
+
+    train, test = next(splits)
+    assert_array_equal(train, [4, 5, 6, 7])
+    assert_array_equal(test, [12, 13, 14, 15])
+
+    train, test = next(splits)
+    assert_array_equal(train, [8, 9, 10, 11])
+    assert_array_equal(test, [16, 17, 18, 19])
+
+    # Test with test_size
+    splits = GroupTimeSeriesSplit(n_splits=2, gap=2, test_size=2).split(X, y, groups)
+
+    train, test = next(splits)
+    assert_array_equal(train, np.arange(8))
+    assert_array_equal(test, [12, 13, 14, 15])
+
+    train, test = next(splits)
+    assert_array_equal(train, np.arange(12))
+    assert_array_equal(test, [16, 17, 18, 19])
+
+    # Verify proper error is thrown
+    with pytest.raises(ValueError, match="Too many splits.*and gap"):
+        splits = GroupTimeSeriesSplit(n_splits=4, gap=2).split(X, y, groups)
+
+        next(splits)
+
+
+def test_group_time_series_invalid_groups():
+    X = np.zeros((10, 2))
+    y = np.zeros(10)
+
+    # Number of groups does not match number of samples
+    groups = np.array([0, 0, 1, 1, 2, 2, 3, 3])
+
+    with pytest.raises(ValueError, match="Each sample must be assigned to a group"):
+        next(GroupTimeSeriesSplit(n_splits=2).split(X, y, groups))
 
 
 @ignore_warnings
