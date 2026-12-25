@@ -1575,7 +1575,7 @@ class GroupTimeSeriesSplit(BaseCrossValidator):
                 train_group_start = max(0, train_group_end - self.max_train_size)
 
             train_mask = (group_codes >= train_group_start) & (
-                group_codes < train_group_end - self.gap
+                group_codes < train_group_end
             )
 
             test_mask = (group_codes >= test_group_start) & (
