@@ -14,6 +14,7 @@ from collections.abc import Iterable
 from inspect import signature
 from itertools import chain, combinations
 from math import ceil, floor
+from typing import override
 
 import numpy as np
 from scipy.special import comb
@@ -1304,6 +1305,287 @@ class TimeSeriesSplit(_BaseKFold):
                     indices[:train_end],
                     indices[test_start : test_start + test_size],
                 )
+
+
+class GroupTimeSeriesSplit(BaseCrossValidator):
+    """Time series cross-validator for grouped observations.
+
+    Provides train/test indices to split time-ordered data while ensuring
+    that observations belonging to the same group are assigned to the
+    same fold.
+
+    Groups are ordered chronologically according to their first occurrence
+    in the input data. The numerical or alphabetical ordering of group
+    labels is not used to determine their temporal order.
+
+    In the ``k``-th split, the first groups are used for training and the
+    next ``test_size`` groups are used for testing. The training set
+    expands with each successive split, unless ``max_train_size`` is
+    specified.
+
+    Unlike :class:`~sklearn.model_selection.TimeSeriesSplit`, this
+    cross-validator operates on groups rather than individual samples.
+    Consequently, ``test_size``, ``gap``, and ``max_train_size`` are
+    measured in numbers of groups, not numbers of samples.
+
+    Parameters
+    ----------
+    n_splits : int, default=5
+        Number of splits. Must be at least 2.
+
+    max_train_size : int, default=None
+        Maximum number of groups allowed in a single training set.
+        If ``None``, all available preceding groups are used.
+
+    test_size : int, default=None
+        Number of groups in each test set.
+
+        If ``None``, defaults to
+        ``n_groups // (n_splits + 1)``, where ``n_groups`` is the
+        number of distinct groups.
+
+    gap : int, default=0
+        Number of groups to exclude between the end of the training
+        set and the beginning of the test set.
+
+    Attributes
+    ----------
+    n_splits : int
+        Number of splits.
+
+    max_train_size : int or None
+        Maximum number of training groups.
+
+    test_size : int or None
+        Number of groups in each test set.
+
+    gap : int
+        Number of groups excluded between training and testing.
+
+    See Also
+    --------
+    TimeSeriesSplit : Cross-validator for time-ordered observations.
+    GroupKFold : K-fold iterator variant with non-overlapping groups.
+
+    Notes
+    -----
+    Let ``n_groups`` denote the number of distinct groups and let
+    ``test_size`` be the number of groups in each test set.
+
+    When ``test_size`` is not specified, it is calculated as::
+
+        test_size = n_groups // (n_splits + 1)
+
+    The first test set starts at group index::
+
+        n_groups - n_splits * test_size
+
+    For a test set beginning at group index ``s``, the training groups
+    are selected from::
+
+        [0, s - gap)
+
+    If ``max_train_size`` is specified, only the most recent
+    ``max_train_size`` eligible training groups are retained.
+
+    Groups are identified using their first occurrence in ``groups``.
+    Samples within a group do not need to be contiguous. However,
+    the input data must already be ordered chronologically at the
+    group level.
+
+    Examples
+    --------
+    >>> import numpy as np
+    >>> X = np.arange(12).reshape(-1, 1)
+    >>> groups = np.repeat(np.arange(6), 2)
+    >>> gtscv = GroupTimeSeriesSplit(n_splits=2)
+    >>> for train_index, test_index in gtscv.split(X, groups=groups):
+    ...     print("TRAIN:", train_index, "TEST:", test_index)
+    TRAIN: [0 1 2 3] TEST: [4 5 6 7]
+    TRAIN: [0 1 2 3 4 5 6 7] TEST: [8 9 10 11]
+    """
+
+    def __init__(
+        self,
+        n_splits=5,
+        *,
+        max_train_size=None,
+        test_size=None,
+        gap=0,
+    ):
+        self.n_splits = n_splits
+        self.max_train_size = max_train_size
+        self.test_size = test_size
+        self.gap = gap
+
+        self._validate_parameters()
+
+    def _validate_parameters(self):
+        """Validate constructor parameters."""
+
+        if (
+            isinstance(self.n_splits, (bool, np.bool_))
+            or not isinstance(self.n_splits, numbers.Integral)
+            or self.n_splits < 2
+        ):
+            raise ValueError(
+                f"n_splits must be an integer greater than or equal "
+                f"to 2. Got {self.n_splits!r}."
+            )
+
+        if self.max_train_size is not None:
+            if (
+                isinstance(self.max_train_size, (bool, np.bool_))
+                or not isinstance(self.max_train_size, numbers.Integral)
+                or self.max_train_size < 1
+            ):
+                raise ValueError(
+                    "max_train_size must be a positive integer "
+                    "or None. "
+                    f"Got {self.max_train_size!r}."
+                )
+
+        if self.test_size is not None:
+            if (
+                isinstance(self.test_size, (bool, np.bool_))
+                or not isinstance(self.test_size, numbers.Integral)
+                or self.test_size < 1
+            ):
+                raise ValueError(
+                    "test_size must be a positive integer or None. "
+                    f"Got {self.test_size!r}."
+                )
+
+        if (
+            isinstance(self.gap, (bool, np.bool_))
+            or not isinstance(self.gap, numbers.Integral)
+            or self.gap < 0
+        ):
+            raise ValueError(f"gap must be a non-negative integer. Got {self.gap!r}.")
+
+    @override
+    def get_n_splits(self, X=None, y=None, groups=None):
+        """Return the number of splitting iterations.
+
+        Parameters
+        ----------
+        X : object, default=None
+            Always ignored, exists for compatibility.
+
+        y : object, default=None
+            Always ignored, exists for compatibility.
+
+        groups : object, default=None
+            Always ignored, exists for compatibility.
+
+        Returns
+        -------
+        n_splits : int
+            Number of splitting iterations.
+        """
+        return self.n_splits
+
+    def split(self, X, y=None, groups=None):
+        """Generate indices to split data into training and test sets.
+
+        Parameters
+        ----------
+        X : array-like of shape (n_samples, n_features)
+            Training data.
+
+        y : array-like of shape (n_samples,), default=None
+            Always ignored. Exists for compatibility with the
+            scikit-learn cross-validation API.
+
+        groups : array-like of shape (n_samples,)
+            Group labels for the samples. Groups must be ordered
+            chronologically according to their first occurrence.
+
+        Yields
+        ------
+        train : ndarray of shape (n_train_samples,)
+            Indices of the training samples.
+
+        test : ndarray of shape (n_test_samples,)
+            Indices of the test samples.
+        """
+        if groups is None:
+            raise ValueError("The 'groups' parameter must be provided.")
+
+        n_samples = _num_samples(X)
+        groups = column_or_1d(groups)
+
+        if n_samples != groups.shape[0]:
+            raise ValueError(
+                "Each sample must be assigned to a group. "
+                f"Got {n_samples} samples and {groups.shape[0]} group labels."
+            )
+
+        _, first_indices, inverse = np.unique(
+            groups, return_index=True, return_inverse=True
+        )
+
+        chronological_order = np.argsort(first_indices)
+
+        chronological_codes = np.empty_like(chronological_order)
+        chronological_codes[chronological_order] = np.arange(len(chronological_order))
+
+        group_codes = chronological_codes[inverse]
+        n_groups = len(first_indices)
+
+        # Groups must appear in contiguous blocks.
+        if np.any(np.diff(group_codes) < 0):
+            raise ValueError(
+                "Samples belonging to each group must be contiguous in the input data."
+            )
+
+        n_folds = self.n_splits + 1
+
+        if n_folds > n_groups:
+            raise ValueError(
+                f"Cannot have number of folds={n_folds} greater than "
+                f"the number of groups={n_groups}."
+            )
+
+        test_size = (
+            self.test_size if self.test_size is not None else n_groups // n_folds
+        )
+
+        if n_groups - self.n_splits * test_size - self.gap <= 0:
+            raise ValueError(
+                f"Too many splits={self.n_splits} for number of groups"
+                f"={n_groups} with test_size={test_size} and gap={self.gap}."
+            )
+
+        indices = np.arange(n_samples)
+
+        test_group_starts = range(
+            n_groups - self.n_splits * test_size,
+            n_groups,
+            test_size,
+        )
+
+        for test_group_start in test_group_starts:
+            test_group_end = test_group_start + test_size
+            train_group_end = test_group_start - self.gap
+
+            train_group_start = 0
+
+            if self.max_train_size is not None:
+                train_group_start = max(0, train_group_end - self.max_train_size)
+
+            train_mask = (group_codes >= train_group_start) & (
+                group_codes < train_group_end - self.gap
+            )
+
+            test_mask = (group_codes >= test_group_start) & (
+                group_codes < test_group_end
+            )
+
+            train_indices = indices[train_mask]
+            test_indices = indices[test_mask]
+
+            yield train_indices, test_indices
 
 
 class LeaveOneGroupOut(GroupsConsumerMixin, BaseCrossValidator):
